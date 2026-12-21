@@ -16,8 +16,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Instalador do Taskbar Studio")]
 [assembly: AssemblyProduct("Taskbar Studio")]
 [assembly: AssemblyDescription("Instala o Taskbar Studio")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace TaskbarStudioSetup
@@ -29,7 +29,7 @@ namespace TaskbarStudioSetup
     static class Setup
     {
         const string AppName = "Taskbar Studio";
-        const string Version = "1.1.0";
+        const string Version = "1.1.1";
         const string Publisher = "Taskbar Studio";
         const string ExeName = "TaskbarStudio.exe";
         const string UninstallerName = "Desinstalar.exe";

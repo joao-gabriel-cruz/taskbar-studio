@@ -181,6 +181,18 @@ namespace TaskbarStudio
             SetWindowPos(h, above, r.X, r.Y, r.W, r.H, 0x0010 /*NOACTIVATE*/ | 0x4000 /*ASYNCWINDOWPOS*/);
         }
 
+        /// <summary>Versão direta (só para janelas da própria thread).</summary>
+        public static void PlaceBelowNow(IntPtr h, IntPtr above, DockEngine.NRect r)
+        {
+            SetWindowPos(h, above, r.X, r.Y, r.W, r.H, 0x0010 /*NOACTIVATE*/);
+        }
+
+        public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+        [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
+        [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hook);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        public static uint ProcessOf(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
+
         public static void ShowNoActivate(IntPtr h, bool show) { ShowWindowAsync(h, show ? 4 /*SW_SHOWNOACTIVATE*/ : 0); }
 
         /// <summary>Janela que não recebe cliques, não ativa e não aparece no Alt+Tab.</summary>

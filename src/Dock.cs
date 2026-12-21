@@ -20,7 +20,7 @@ namespace TaskbarStudio
     public sealed class DockEngine : IDisposable
     {
         const int TickMs = 30;
-        const int LayoutEvery = 6;     // relê a posição dos ícones a cada ~180 ms
+        const int LayoutMs = 150;      // relê a posição dos ícones a cada ~150 ms
         const int Inset = 4;           // folga entre o dock e as bordas da barra
         const int Pad = 6;             // folga entre os ícones e a ponta do dock
         const int MergeGap = 10;       // grupos mais próximos que isso viram um só
@@ -50,12 +50,23 @@ namespace TaskbarStudio
         readonly object gate = new object();
         readonly Dictionary<IntPtr, Bar> bars = new Dictionary<IntPtr, Bar>();
         readonly Dictionary<IntPtr, Window> pills = new Dictionary<IntPtr, Window>();   // só na thread da interface
-        Timer timer;
+        // Duas threads: uma rápida (posição, recorte, visibilidade) e uma lenta (posição dos ícones pela
+        // Automação de Interface, que trava enquanto o Explorer anima a barra). Elas não se esperam.
+        Thread worker, layoutWorker;
+        readonly AutoResetEvent kick = new AutoResetEvent(false);
+        volatile int generation;
         int tick;
-        bool on, showTray = true;
+        volatile bool on;
+        bool showTray = true;
         int radius = 14;
         Color fill, stroke;
         bool shadow;
+        HashSet<IntPtr> fullscreen = new HashSet<IntPtr>();
+
+        // Aviso do Windows a cada movimento da barra (para o fundo acompanhar a animação na hora)
+        IntPtr hook;
+        uint hookedPid;
+        Native.WinEventProc hookProc;
 
         public DockEngine() { ui = Dispatcher.CurrentDispatcher; }
 
@@ -71,23 +82,61 @@ namespace TaskbarStudio
                 showTray = s.DockTray;
                 radius = s.DockRadius;
                 ComputeLook(s, lightTheme, out fill, out stroke, out shadow);
-                if (layoutChanged) foreach (Bar b in bars.Values) b.RegionKey = null;
+                if (layoutChanged) foreach (Bar b in bars.Values) { b.RegionKey = null; b.Segments = new List<NRect>(); }
                 if (want && !on)
                 {
                     on = true;
                     tick = 0;
-                    timer = new Timer(Tick, null, 0, TickMs);
+                    int gen = ++generation;
+                    worker = new Thread(() => WorkerLoop(gen)) { IsBackground = true, Name = "Dock" };
+                    layoutWorker = new Thread(() => LayoutLoop(gen)) { IsBackground = true, Name = "Dock layout" };
+                    worker.Start();
+                    layoutWorker.Start();
                 }
                 else if (!want && on)
                 {
                     on = false;
-                    if (timer != null) { timer.Dispose(); timer = null; }
+                    generation++;
+                    kick.Set();
                     foreach (Bar b in bars.Values) ClearRegion(b.Hwnd);
                     bars.Clear();
                 }
             }
-            if (!want) CloseAllPills();
-            else RedrawAllPills();
+            if (!want) { Unhook(); CloseAllPills(); }
+            else { EnsureHook(); RedrawAllPills(); }
+        }
+
+        // ---------- Aviso de movimento (thread da interface) ----------
+
+        void EnsureHook()
+        {
+            IntPtr bar = Native.FindWindow("Shell_TrayWnd", null);
+            uint pid = bar == IntPtr.Zero ? 0 : Native.ProcessOf(bar);
+            if (pid == 0 || (hook != IntPtr.Zero && pid == hookedPid)) return;
+            Unhook();
+            if (hookProc == null) hookProc = OnWinEvent;
+            hook = Native.SetWinEventHook(0x800B /*EVENT_OBJECT_LOCATIONCHANGE*/, 0x800B, IntPtr.Zero, hookProc, pid, 0,
+                                          0 /*OUTOFCONTEXT*/ | 2 /*SKIPOWNPROCESS*/);
+            hookedPid = pid;
+        }
+
+        void Unhook()
+        {
+            if (hook != IntPtr.Zero) Native.UnhookWinEvent(hook);
+            hook = IntPtr.Zero;
+            hookedPid = 0;
+        }
+
+        void OnWinEvent(IntPtr h, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+        {
+            if (idObject != 0 || idChild != 0 || !on) return;
+            Window w;
+            if (!pills.TryGetValue(hwnd, out w)) return;
+            NRect r;
+            if (!Native.GetRect(hwnd, out r)) return;
+            // Move o fundo junto com a barra, na mesma hora (janela desta thread: chamada direta)
+            Native.PlaceBelowNow(new WindowInteropHelper(w).Handle, hwnd, r);
+            kick.Set();
         }
 
         public static void ComputeLook(EffectSettings s, bool light, out Color fill, out Color stroke, out bool shadow)
@@ -116,13 +165,64 @@ namespace TaskbarStudio
         //  Thread de trabalho
         // ================================================================
 
-        void Tick(object state)
+        void WorkerLoop(int gen)
+        {
+            while (on && gen == generation)
+            {
+                kick.WaitOne(TickMs);
+                if (!on || gen != generation) break;
+                Tick();
+            }
+        }
+
+        /// <summary>Lê a posição dos ícones sem segurar a trava: se o Explorer estiver ocupado, só isto espera.</summary>
+        void LayoutLoop(int gen)
+        {
+            while (on && gen == generation)
+            {
+                try { LayoutPass(gen); }
+                catch (Exception ex) { Store.Log(ex); }
+                Thread.Sleep(LayoutMs);
+            }
+        }
+
+        void LayoutPass(int gen)
+        {
+            {
+                List<KeyValuePair<IntPtr, NRect>> snapshot = new List<KeyValuePair<IntPtr, NRect>>();
+                bool tray;
+                lock (gate)
+                {
+                    foreach (Bar b in bars.Values) snapshot.Add(new KeyValuePair<IntPtr, NRect>(b.Hwnd, b.Rect));
+                    tray = showTray;
+                }
+                foreach (KeyValuePair<IntPtr, NRect> s in snapshot)
+                {
+                    if (s.Value.W <= 0) continue;
+                    List<NRect> seg = ReadSegments(s.Key, s.Value, tray);
+                    if (seg == null || seg.Count == 0) continue;
+                    lock (gate)
+                    {
+                        Bar b;
+                        if (!on || gen != generation || !bars.TryGetValue(s.Key, out b) || tray != showTray) continue;
+                        // Só aceita se a barra não andou durante a leitura (senão a conta sai torta)
+                        if (b.Rect.X != s.Value.X || b.Rect.Y != s.Value.Y) continue;
+                        if (SameList(seg, b.Segments)) continue;
+                        b.Segments = seg;
+                        PostDraw(b);
+                    }
+                    kick.Set();
+                }
+            }
+        }
+
+        void Tick()
         {
             if (!Monitor.TryEnter(gate)) return;
             try
             {
                 if (!on) return;
-                bool layout = tick % LayoutEvery == 0;
+                bool slow = tick % 6 == 0;
                 bool zcheck = tick % 3 == 0;
                 tick++;
 
@@ -137,7 +237,8 @@ namespace TaskbarStudio
                     }
                 }
 
-                HashSet<IntPtr> fullscreen = layout ? Native.MonitorsWithFullscreenWindow() : null;
+                if (slow) fullscreen = Native.MonitorsWithFullscreenWindow();
+                if (slow) ui.BeginInvoke(new Action(EnsureHook));   // o Explorer pode ter reiniciado
 
                 foreach (IntPtr h in current)
                 {
@@ -157,26 +258,32 @@ namespace TaskbarStudio
                     bool moved = r.X != b.Rect.X || r.Y != b.Rect.Y || r.W != b.Rect.W || r.H != b.Rect.H;
                     b.Rect = r;
 
-                    if (layout || b.Segments.Count == 0)
-                    {
-                        List<NRect> seg = ReadSegments(b);
-                        if (seg != null && seg.Count > 0 && !SameList(seg, b.Segments))
-                        {
-                            b.Segments = seg;
-                            PostDraw(b);
-                        }
-                    }
-
-                    // Barra escondida (ocultar automaticamente): sobra uma faixa fina na borda da tela.
-                    // Ela precisa continuar na região, senão o mouse não consegue mais revelar a barra.
+                    // Barra escondida (ocultar automaticamente) e parada: sobra uma faixa fina na borda da
+                    // tela. Só a fileira de pixels colada na borda entra na região — é o que o mouse toca
+                    // para revelar a barra. Durante a animação nada é acrescentado (senão aparece uma linha).
                     b.Peek = new NRect();
+                    bool parked = false;
                     NRect mon;
                     if (Native.GetMonitorRect(h, out mon))
                     {
                         int ix = Math.Max(r.X, mon.X), iy = Math.Max(r.Y, mon.Y);
                         int ir = Math.Min(r.R, mon.R), ib = Math.Min(r.B, mon.B);
-                        if (ir > ix && ib > iy && (ir - ix < r.W || ib - iy < r.H))
-                            b.Peek = new NRect(ix - r.X, iy - r.Y, ir - ix, ib - iy);
+                        int visW = ir - ix, visH = ib - iy;
+                        if (visW > 0 && visH > 0)
+                        {
+                            if (visH < r.H && visH <= 4)
+                            {
+                                parked = true;
+                                int row = r.B > mon.B ? ib - 1 : iy;           // borda de baixo ou de cima da tela
+                                b.Peek = new NRect(ix - r.X, row - r.Y, visW, 1);
+                            }
+                            else if (visW < r.W && visW <= 4)
+                            {
+                                parked = true;
+                                int col = r.R > mon.R ? ir - 1 : ix;           // barra na direita ou na esquerda
+                                b.Peek = new NRect(col - r.X, iy - r.Y, 1, visH);
+                            }
+                        }
                     }
 
                     if (b.Segments.Count > 0)
@@ -192,17 +299,15 @@ namespace TaskbarStudio
                     IntPtr pill = b.Pill;
                     if (pill == IntPtr.Zero) continue;
 
-                    if (fullscreen != null)
-                    {
-                        bool hide = !Native.IsVisible(h) || fullscreen.Contains(Native.MonitorOf(h)) || b.Segments.Count == 0;
-                        if (hide != b.Hidden)
-                        {
-                            b.Hidden = hide;
-                            Native.ShowNoActivate(pill, !hide);
-                        }
-                    }
+                    // Com a barra escondida o fundo some junto (senão a sombra vaza na borda da tela)
+                    bool hide = parked || !Native.IsVisible(h) || fullscreen.Contains(Native.MonitorOf(h)) || b.Segments.Count == 0;
                     if (moved || (zcheck && Native.PrevWindow(pill) != h))
-                        Native.PlaceBelow(pill, h, r);
+                        PostFollow(h, pill);
+                    if (hide != b.Hidden)
+                    {
+                        b.Hidden = hide;
+                        Native.ShowNoActivate(pill, !hide);
+                    }
                 }
             }
             catch (Exception ex) { Store.Log(ex); }
@@ -221,23 +326,23 @@ namespace TaskbarStudio
         /// Lê pela Automação de Interface onde estão os botões da barra. Quando a barra está
         /// escondida (ocultar automaticamente), a árvore some: devolve null e mantém o último layout.
         /// </summary>
-        List<NRect> ReadSegments(Bar b)
+        List<NRect> ReadSegments(IntPtr hwnd, NRect rect, bool tray)
         {
             List<NRect> raw = new List<NRect>();
             try
             {
-                AutomationElement root = AutomationElement.FromHandle(b.Hwnd);
-                Collect(root, 0, raw);
+                AutomationElement root = AutomationElement.FromHandle(hwnd);
+                Collect(root, 0, raw, tray);
             }
             catch { return null; }
             if (raw.Count == 0) return null;
 
-            bool hz = b.Horizontal;
+            bool hz = rect.W >= rect.H;
             // Para relativo à barra e só no eixo principal
             List<KeyValuePair<int, int>> spans = new List<KeyValuePair<int, int>>();
             foreach (NRect e in raw)
             {
-                int s = hz ? e.X - b.Rect.X : e.Y - b.Rect.Y;
+                int s = hz ? e.X - rect.X : e.Y - rect.Y;
                 int len = hz ? e.W : e.H;
                 if (len <= 0) continue;
                 spans.Add(new KeyValuePair<int, int>(s, s + len));
@@ -255,8 +360,8 @@ namespace TaskbarStudio
                 else merged.Add(sp);
             }
 
-            int main = hz ? b.Rect.W : b.Rect.H;
-            int cross = hz ? b.Rect.H : b.Rect.W;
+            int main = hz ? rect.W : rect.H;
+            int cross = hz ? rect.H : rect.W;
             List<NRect> result = new List<NRect>();
             foreach (KeyValuePair<int, int> m in merged)
             {
@@ -268,7 +373,7 @@ namespace TaskbarStudio
             return result;
         }
 
-        void Collect(AutomationElement e, int depth, List<NRect> raw)
+        void Collect(AutomationElement e, int depth, List<NRect> raw, bool tray)
         {
             if (depth > 5) return;
             TreeWalker w = TreeWalker.RawViewWalker;
@@ -284,7 +389,7 @@ namespace TaskbarStudio
                 }
                 else if (id == "SystemTrayIcon")
                 {
-                    if (showTray && cls != "SystemTray.ShowDesktopButton") Add(raw, info.BoundingRectangle);
+                    if (tray && cls != "SystemTray.ShowDesktopButton") Add(raw, info.BoundingRectangle);
                 }
                 else if (info.ControlType == ControlType.Button && depth >= 3)
                 {
@@ -293,7 +398,7 @@ namespace TaskbarStudio
                 }
                 else if (info.ControlType == ControlType.Pane || info.ControlType == ControlType.Group || info.ControlType == ControlType.Custom)
                 {
-                    if (cls != "TrayNotifyWnd" && cls != "ReBarWindow32") Collect(c, depth + 1, raw);
+                    if (cls != "TrayNotifyWnd" && cls != "ReBarWindow32") Collect(c, depth + 1, raw, tray);
                 }
                 c = w.GetNextSibling(c);
             }
@@ -339,6 +444,19 @@ namespace TaskbarStudio
         void PostCreatePill(Bar b) { ui.BeginInvoke(new Action(() => CreatePill(b))); }
         void PostClosePill(IntPtr bar) { ui.BeginInvoke(new Action(() => ClosePill(bar))); }
         void PostDraw(Bar b) { ui.BeginInvoke(new Action(() => Draw(b))); }
+
+        /// <summary>
+        /// Reposiciona o fundo na thread da interface, lendo a posição da barra no momento de mover
+        /// (uma posição lida antes poderia chegar atrasada e puxar o fundo de volta).
+        /// </summary>
+        void PostFollow(IntPtr bar, IntPtr pill)
+        {
+            ui.BeginInvoke(new Action(() =>
+            {
+                NRect now;
+                if (on && Native.GetRect(bar, out now)) Native.PlaceBelowNow(pill, bar, now);
+            }));
+        }
 
         void CreatePill(Bar b)
         {
@@ -430,11 +548,12 @@ namespace TaskbarStudio
             lock (gate)
             {
                 on = false;
-                if (timer != null) { timer.Dispose(); timer = null; }
+                generation++;
+                kick.Set();
                 foreach (Bar b in bars.Values) ClearRegion(b.Hwnd);
                 bars.Clear();
             }
-            if (ui.CheckAccess()) CloseAllPills();
+            if (ui.CheckAccess()) { Unhook(); CloseAllPills(); }
             ResetRegions();
         }
     }
