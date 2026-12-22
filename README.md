@@ -89,3 +89,7 @@ src/Store.cs            arquivos em %APPDATA%, estilos prontos, iniciar com o Wi
 installer/Setup.cs      instalador e desinstalador (um exe só, com o app embutido)
 installer/BuildMsi.cs   gerador do .msi (msi.dll + makecab)
 ```
+
+## Licença
+
+[MIT](LICENSE)
